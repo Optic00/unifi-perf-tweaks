@@ -9,6 +9,21 @@
 # eMMC location. On first run, it migrates the existing data. On subsequent
 # boots, it sets up the bind mount directly.
 #
+# Which copy is current: unifi-mongodb starts on the eMMC copy at every boot,
+# before udm-boot runs this script, and a WiredTiger checkpoint rewrites
+# WiredTiger.turtle there. So the eMMC copy can look newer than the SSD copy,
+# and an mtime check would copy the eMMC snapshot over the SSD data. Instead,
+# a marker file ($MARKER) records that the SSD copy is authoritative, as in
+# 08-postgresql-ssd-offload.sh:
+#   - Written once the bind is active, before unifi starts on the SSD copy,
+#     and by a run that finds the bind already active.
+#   - Removed by mongodb-ssd-decommission.sh, with /data/unifi-db-ssd.
+#   - Marker present + SSD copy present: bind the SSD copy, no copy.
+#   - Marker absent + SSD copy present (after Remove, or a gateway that ran an
+#     older 06 and has not run this one with the bind active): the newer
+#     WiredTiger.turtle decides, as before. A re-migration moves the SSD copy
+#     aside (never deleted) instead of copying over it.
+#
 # Requires: NVMe SSD with a /volume* mount point (UCG-Fiber, UCG-Max, or
 # any model with an internal SSD). Not needed on eMMC-only models
 # (UCG-Lite, etc.) - those models don't have an SSD to offload to.
@@ -18,6 +33,8 @@
 # ─── Configuration ───
 SSD_DB_SUBDIR="unifi-db"             # Subdir on the SSD for MongoDB data
 EMMC_DB_DIR="/data/unifi/data/db"    # Stock MongoDB location (eMMC)
+STATE_DIR="/data/unifi-db-ssd"       # Shared with 07 (backup.sh); eMMC
+MARKER="$STATE_DIR/ssd-active"       # SSD copy is authoritative
 MAX_WAIT=60                          # Seconds to wait for SSD mount at boot
 
 LOG_TAG="mongodb-ssd-offload"
@@ -82,7 +99,27 @@ detect_ssd_mount() {
 # Check if already bind-mounted
 # mountpoint returns 0 only if the path is a mount point itself (not just a subdirectory
 # of a mounted filesystem). Stock MongoDB is just a subdir of /data, not its own mount.
+write_marker() {
+    if mkdir -p "$STATE_DIR" &&
+        echo "$(date +%s) $1" > "$MARKER.tmp" &&
+        mv -f "$MARKER.tmp" "$MARKER" &&
+        sync -f "$STATE_DIR"; then
+        return 0
+    fi
+    rm -f "$MARKER.tmp"
+    return 1
+}
+
 if mountpoint -q "$EMMC_DB_DIR" 2>/dev/null; then
+    # Deployed before the marker existed: the active bind makes the SSD copy authoritative.
+    if [ ! -f "$MARKER" ]; then
+        if write_marker "$(findmnt -no SOURCE "$EMMC_DB_DIR" 2>/dev/null)"; then
+            log "Bind mount active; SSD authority marker written."
+        else
+            log "ERROR: Could not write $MARKER. The next boot could re-migrate the eMMC copy."
+            exit 1
+        fi
+    fi
     log "Already bind-mounted to SSD. Nothing to do."
     exit 0
 fi
@@ -169,22 +206,35 @@ stop_mongod_and_unifi() {
     return 0
 }
 
-# Check if SSD copy exists and is current
+# Logs the error, starts unifi again on the eMMC copy if we stopped it, exits 1
+abort_to_emmc() {
+    log "ERROR: $1 Controller will use eMMC."
+    if [ "$RESTART_UNIFI" = true ]; then
+        systemctl start unifi
+    fi
+    exit 1
+}
+
+# Which copy is current: see the header. Decided by the marker, not by mtimes.
 if [ -f "$SSD_DB_DIR/WiredTiger" ]; then
-    # Compare timestamps: if eMMC data is newer than SSD, the SSD copy is stale
-    # (e.g., after a removal that copied SSD back to eMMC, then ran on eMMC for a while).
-    # Re-migrate to pick up the newer eMMC data.
     EMMC_TS=$(stat -c %Y "$EMMC_DB_DIR/WiredTiger.turtle" 2>/dev/null || echo 0)
     SSD_TS=$(stat -c %Y "$SSD_DB_DIR/WiredTiger.turtle" 2>/dev/null || echo 0)
-    if [ "$EMMC_TS" -gt "$SSD_TS" ]; then
-        log "SSD copy is stale (eMMC is newer). Will re-migrate."
+    if [ -f "$MARKER" ]; then
+        log "SSD copy is authoritative. Setting up bind mount."
+        NEEDS_MIGRATION=false
+    elif [ "$EMMC_TS" -gt "$SSD_TS" ]; then
+        log "No SSD authority marker and the eMMC copy is newer. Will re-migrate."
         NEEDS_MIGRATION=true
     else
-        log "SSD copy found and current. Setting up bind mount."
+        log "No SSD authority marker; SSD copy is current. Setting up bind mount."
         NEEDS_MIGRATION=false
     fi
 else
-    log "No SSD copy found. Will perform initial migration."
+    if [ -f "$MARKER" ]; then
+        log "WARNING: SSD authority marker set, but no SSD copy at $SSD_DB_DIR. Migrating the eMMC copy."
+    else
+        log "No SSD copy found. Will perform initial migration."
+    fi
     NEEDS_MIGRATION=true
 fi
 
@@ -199,11 +249,23 @@ if ! stop_mongod_and_unifi; then
     exit 1
 fi
 
-# First-run migration: copy eMMC → SSD now that mongod is guaranteed down
+# Migration: copy eMMC → SSD now that mongod is guaranteed down. The copy goes
+# to a staging dir and is renamed into place, so a failed copy is never bound.
 if [ "$NEEDS_MIGRATION" = true ]; then
-    mkdir -p "$SSD_DB_DIR"
+    if [ -e "$SSD_DB_DIR" ]; then
+        STALE_DIR="$SSD_DB_DIR.stale-$(date +%Y%m%d%H%M%S)"
+        mv -T "$SSD_DB_DIR" "$STALE_DIR" || abort_to_emmc "Cannot move the older SSD copy aside."
+        log "Older SSD copy moved aside to $STALE_DIR."
+    fi
+    STAGE=$(mktemp -d "$SSD_DB_DIR.migrate.XXXXXX") || abort_to_emmc "Cannot create a staging dir on the SSD."
     log "Copying $EMMC_DB_DIR to $SSD_DB_DIR..."
-    cp -a "$EMMC_DB_DIR"/* "$SSD_DB_DIR"/
+    if ! cp -a "$EMMC_DB_DIR"/. "$STAGE"/ || ! sync -f "$STAGE" ||
+        ! chown "$(stat -c '%u:%g' "$EMMC_DB_DIR")" "$STAGE" || ! chmod "$(stat -c '%a' "$EMMC_DB_DIR")" "$STAGE" ||
+        ! mv -T "$STAGE" "$SSD_DB_DIR"; then
+        rm -rf -- "$STAGE"
+        abort_to_emmc "Copy to the SSD failed."
+    fi
+    sync -f "$SSD_DB_DIR"
     log "Migration complete. $(du -sh "$SSD_DB_DIR" | cut -f1) copied."
 fi
 
@@ -213,11 +275,16 @@ mount --bind "$SSD_DB_DIR" "$EMMC_DB_DIR"
 if mountpoint -q "$EMMC_DB_DIR" 2>/dev/null; then
     log "Bind mount active: $EMMC_DB_DIR -> $SSD_DB_DIR (SSD)"
 else
-    log "ERROR: Bind mount failed. Controller will use eMMC."
-    if [ "$RESTART_UNIFI" = true ]; then
-        systemctl start unifi
+    abort_to_emmc "Bind mount failed."
+fi
+
+# Mark the SSD copy authoritative before unifi writes to it
+if [ ! -f "$MARKER" ] && ! write_marker "$SSD_DB_DIR"; then
+    if ! umount "$EMMC_DB_DIR"; then
+        log "ERROR: Could not write $MARKER or unmount $EMMC_DB_DIR. Not starting unifi; manual recovery required."
+        exit 1
     fi
-    exit 1
+    abort_to_emmc "Could not write $MARKER."
 fi
 
 # Start unifi if we stopped it (or if it needs starting after migration)

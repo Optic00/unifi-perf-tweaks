@@ -74,7 +74,7 @@ du -sh /volume1/unifi-db
 - **UniFi OS upgrades:** The overlay resets, but `/data/on_boot.d/` and `/volume1/unifi-db/` both persist. The boot script re-applies the bind mount on next boot.
 - **Factory reset:** May wipe `/volume1`. MongoDB falls back to eMMC. The boot script will re-migrate on next boot.
 
-**Important:** After a firmware upgrade, the controller may have started on eMMC before the boot script ran. If you see stale data, stop the controller, compare timestamps on `WiredTiger` between `/data/unifi/data/db/` and `/volume1/unifi-db/`, and copy the newer one.
+**Which copy is current:** At every boot the controller starts on the eMMC copy before the boot script runs, so the eMMC copy can look newer than the SSD copy. The script does not compare timestamps. Once the bind is active it writes `/data/unifi-db-ssd/ssd-active`, and while that marker exists the SSD copy is authoritative: the script binds it and copies nothing. Without the marker (after Remove, or on a gateway that ran an older script), the newer `WiredTiger.turtle` decides as before; when the eMMC copy wins, the SSD copy is moved aside to `unifi-db.stale-<timestamp>`, never deleted, and the eMMC copy is migrated again.
 
 ## Reverting
 
@@ -126,7 +126,7 @@ ssh root@<gateway-ip> 'bash /data/mongodb-ssd-decommission.sh --decommission'
 Both modes:
 
 1. Stop `unifi.service`, then `unifi-mongodb.service`. Abort if `mongod` does not exit in 30 s. Stopping `unifi` first also blocks the Network 11 on-demand `mongod`.
-2. Unmount the bind and pick the newest copy by `WiredTiger.turtle` mtime.
+2. Unmount the bind and pick the current copy: the SSD copy while `/data/unifi-db-ssd/ssd-active` exists or the bind was active, else the newest by `WiredTiger.turtle` mtime.
 3. If the SSD copy is newer, check eMMC free space, copy it to a staging dir on the eMMC, check the copy, then swap it in. The old eMMC copy is moved aside, not overwritten.
 4. Move `06`, `07` and the 07 cron to `/data/on_boot.d.disabled/mongodb-<timestamp>/`. Remove `/data/unifi-db-ssd/`.
 5. Start `unifi.service` and, for `--decommission`, confirm the PostgreSQL backend again.

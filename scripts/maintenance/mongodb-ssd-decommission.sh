@@ -19,8 +19,9 @@
 #   3. Stop unifi.service, then unifi-mongodb.service. Abort if mongod stays up.
 #      Stopping unifi first also blocks the Network 11 on-demand mongod start.
 #   4. Unmount the /data/unifi/data/db bind mount.
-#   5. Pick the newest copy by WiredTiger.turtle mtime. If the SSD copy is newer,
-#      stage it on the eMMC, check it, then swap it in.
+#   5. Pick the current copy: the SSD copy when 06's authority marker is set
+#      or the bind was active, else the newest by WiredTiger.turtle mtime. If it is the SSD copy, stage
+#      it on the eMMC, check it, then swap it in.
 #   6. Move 06, 07 and the 07 cron to /data/on_boot.d.disabled/, remove the
 #      07 helper.
 #   7. Start unifi.service (and check the backend again for --decommission).
@@ -39,7 +40,8 @@ EMMC_DB_DIR="/data/unifi/data/db"            # Stock MongoDB location (eMMC)
 EMMC_BACKUP_DIR="/data/unifi/data/db-backup" # 07 weekly eMMC archive
 SSD_DB_SUBDIR="unifi-db"                     # 06 SSD copy
 SSD_BACKUP_SUBDIR="unifi-db-backup"          # 07 daily SSD dump
-HELPER_DIR="/data/unifi-db-ssd"              # 07 generated backup.sh
+HELPER_DIR="/data/unifi-db-ssd"              # 07 generated backup.sh, 06 authority marker
+MARKER="$HELPER_DIR/ssd-active"              # 06: the SSD copy is authoritative
 ON_BOOT_DIR="/data/on_boot.d"
 DISABLED_DIR="/data/on_boot.d.disabled"
 CRON_FILE="/etc/cron.d/mongodb-ssd-backup"
@@ -251,8 +253,10 @@ if [ "$BOUND" = true ]; then
 fi
 
 # ─── Step 5: put the newest copy on the eMMC ───
-# WiredTiger.turtle is rewritten on every checkpoint and on clean shutdown,
-# so its mtime marks the newest state (the same check 06 uses).
+# 06's marker or an active bind makes the SSD copy current: the eMMC copy can
+# look newer when mongod ran on it at boot before 06 bound the SSD copy.
+# Otherwise WiredTiger.turtle mtime decides: it is rewritten on every
+# checkpoint and on clean shutdown.
 STEP=5
 turtle_ts() { stat -c %Y "$1/WiredTiger.turtle" 2>/dev/null || echo 0; }
 COPIED=none
@@ -262,7 +266,7 @@ if [ -n "$SSD_DB_DIR" ] && [ -f "$SSD_DB_DIR/WiredTiger.turtle" ]; then
     SSD_TS=$(turtle_ts "$SSD_DB_DIR")
     EMMC_TS=$(turtle_ts "$EMMC_DB_DIR")
     log "WiredTiger.turtle: SSD $(date -u -d "@$SSD_TS" '+%Y-%m-%dT%H:%M:%SZ'), eMMC $(date -u -d "@$EMMC_TS" '+%Y-%m-%dT%H:%M:%SZ')."
-    if [ "$SSD_TS" -gt "$EMMC_TS" ]; then
+    if [ -f "$MARKER" ] || [ "$BOUND" = true ] || [ "$SSD_TS" -gt "$EMMC_TS" ]; then
         SSD_NEWER=true
         # A non-empty mongod.lock means mongod did not shut down cleanly.
         # The newest copy is still kept: WiredTiger recovers from its journal,
